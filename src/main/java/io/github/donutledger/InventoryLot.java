@@ -25,4 +25,4 @@ public class InventoryLot {
         this.totalCost = this.unitCost * this.originalQty;
     }
 }
-```[cite: 66]
+[cite: 66]
