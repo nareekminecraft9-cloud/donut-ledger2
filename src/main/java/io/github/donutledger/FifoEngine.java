@@ -311,6 +311,3 @@ public class OrderRecord {
         status = Status.COMPLETED;
     }
 }
-```[cite: 67]
-
-※ `TransactionType.java` の中身も必要な場合は、そちらもあわせて確認してください（`FifoEngine` と `LedgerStats` で `AH_BUY` / `AH_LISTED` / `AH_CANCEL` / `AH_SELL` / `ORDER_PLACED` / `ORDER_DELIVERY_RECEIVED` / `ORDER_BUY_COMPLETE` / `ORDER_COMPLETED` / `ORDER_SELL_COMPLETE` と `.label` / `.sign` / `.isPurchase()` / `.isSale()` / `.isAh()` / `.isOrder()` が使われています）[cite: 59, 61, 62, 65]。
