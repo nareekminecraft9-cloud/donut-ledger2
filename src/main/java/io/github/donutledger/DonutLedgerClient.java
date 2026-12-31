@@ -2,9 +2,13 @@ package io.github.donutledger;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ClickableWidget;
+import net.minecraft.client.gui.widget.Element;
 import net.minecraft.text.Text;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -12,6 +16,8 @@ import org.slf4j.LoggerFactory;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 public class DonutLedgerClient implements ClientModInitializer {
     public static final String MOD_ID = "donutledger";
@@ -22,6 +28,7 @@ public class DonutLedgerClient implements ClientModInitializer {
     private static LedgerStore store;
     private static ChatTransactionParser parser;
     private static boolean handlingMessage = false;
+    private static boolean sawOrderConfirmScreen = false;
 
     @Override
     public void onInitializeClient() {
@@ -36,6 +43,8 @@ public class DonutLedgerClient implements ClientModInitializer {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> onMessage(message, overlay));
         ClientReceiveMessageEvents.CHAT.register((message, signedMessage, sender, params, receptionTimestamp) ->
             onMessage(message, false));
+
+        ClientTickEvents.END_CLIENT_TICK.register(DonutLedgerClient::onClientTick);
     }
 
     public static LedgerConfig config() {
@@ -63,6 +72,48 @@ public class DonutLedgerClient implements ClientModInitializer {
             config.debugUnmatched = enabled;
             saveConfig(config, configDir);
         }
+    }
+
+    public static void notifyRecorded(Transaction tx) {
+        if (tx == null || config == null || !config.notifyOnRecord) return;
+        String label = tx.type != null ? tx.type.label : "ORDER";
+        sendLocalChat("[DonutLedger] " + label + ": " + tx.item
+            + " x" + tx.quantity + " (" + Formats.money(tx.total) + ")");
+    }
+
+    private static void onClientTick(MinecraftClient client) {
+        if (client == null || store == null) return;
+        Screen screen = client.currentScreen;
+        if (screen == null) {
+            if (sawOrderConfirmScreen) {
+                sawOrderConfirmScreen = false;
+                OrderScreenHook.recordPendingOrderIfAny();
+            }
+            return;
+        }
+
+        List<String> lines = extractScreenLines(screen);
+        OrderScreenHook.OrderDraft draft = OrderScreenHook.parseConfirmScreen(lines);
+        if (draft != null) {
+            sawOrderConfirmScreen = true;
+            OrderScreenHook.captureFromScreenLines(lines);
+        } else if (sawOrderConfirmScreen) {
+            sawOrderConfirmScreen = false;
+            OrderScreenHook.recordPendingOrderIfAny();
+        }
+    }
+
+    private static List<String> extractScreenLines(Screen screen) {
+        List<String> lines = new ArrayList<>();
+        if (screen.getTitle() != null) {
+            lines.add(screen.getTitle().getString());
+        }
+        for (Element child : screen.children()) {
+            if (child instanceof ClickableWidget widget && widget.getMessage() != null) {
+                lines.add(widget.getMessage().getString());
+            }
+        }
+        return lines;
     }
 
     private static ChatTransactionParser createParser(LedgerConfig cfg) {
@@ -132,10 +183,7 @@ public class DonutLedgerClient implements ClientModInitializer {
             Transaction tx = parser.parse(plain, System.currentTimeMillis());
             if (tx != null) {
                 store.add(tx);
-                if (config.notifyOnRecord) {
-                    sendLocalChat("[DonutLedger] " + tx.type.label + ": " + tx.item
-                        + " x" + tx.quantity + " (" + Formats.money(tx.total) + ")");
-                }
+                notifyRecorded(tx);
                 return;
             }
 
