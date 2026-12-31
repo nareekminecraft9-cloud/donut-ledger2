@@ -14,14 +14,11 @@ import java.nio.file.Path;
 import java.util.Locale;
 
 /**
- * DonutSMP の、AH・ORDERの取引を、チャットの通知から記録するだけのクライアントMOD。
- * サーバーへ何も送らず、ゲームの操作も行わない(読み取り専用)。
+ * DonutSMP 専用の AH・ORDER 取引記録 MOD（読み取り専用）。
  */
 public class DonutLedgerClient implements ClientModInitializer {
     public static final Logger LOG = LoggerFactory.getLogger("donutledger");
-
-    /** 同じ行が、続けて届いたときに、二重に記録しない時間(ミリ秒)。 */
-    private static final long DUPLICATE_WINDOW_MS = 500;
+    private static final long DUPLICATE_WINDOW_MS = 800;
 
     private static Path dir;
     private static LedgerConfig config;
@@ -39,22 +36,23 @@ public class DonutLedgerClient implements ClientModInitializer {
         return store;
     }
 
+    public static void saveConfig() {
+        if (config != null && dir != null) config.save(dir);
+    }
+
     @Override
     public void onInitializeClient() {
         dir = FabricLoader.getInstance().getConfigDir().resolve("donutledger");
-
         config = LedgerConfig.load(dir);
         parser = new ChatTransactionParser(config);
         store = new LedgerStore(dir);
         store.load();
 
-        ClientReceiveMessageEvents.GAME.register((message, overlay) -> onMessage(message, overlay));
+        ClientReceiveMessageEvents.GAME.register(DonutLedgerClient::onMessage);
         ClientCommandRegistrationCallback.EVENT.register(LedgerCommands::register);
-
-        LOG.info("Donut Ledger を読み込みました(記録済み {} 件)", store.size());
+        LOG.info("Donut Ledger v2.0.0 を読み込みました (取引 {} 件)", store.size());
     }
 
-    /** 設定とパターンを、読み込み直す。 */
     public static void reload() {
         config = LedgerConfig.load(dir);
         parser = new ChatTransactionParser(config);
@@ -68,16 +66,15 @@ public class DonutLedgerClient implements ClientModInitializer {
     private static boolean onTargetServer() {
         String needle = config.serverHostContains;
         if (needle == null || needle.isBlank()) return true;
-
         ServerInfo info = MinecraftClient.getInstance().getCurrentServerEntry();
         return info != null && info.address != null
             && info.address.toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT));
     }
 
     private static void onMessage(Text message, boolean overlay) {
-        if (overlay || !onTargetServer()) return;
+        if (overlay || !config.autoTracking || !onTargetServer()) return;
 
-        String raw = message.getString();
+        String raw = ChatTransactionParser.stripColors(message.getString());
         if (raw.isBlank()) return;
 
         long now = System.currentTimeMillis();
@@ -85,21 +82,23 @@ public class DonutLedgerClient implements ClientModInitializer {
         lastRaw = raw;
         lastRawTime = now;
 
-        Transaction transaction = parser.parse(raw, now);
+        Transaction tx = parser.parse(raw, now);
         MinecraftClient client = MinecraftClient.getInstance();
 
-        if (transaction == null) {
-            if (config.debugUnmatched && raw.contains("$") && client.player != null) {
+        if (tx == null) {
+            if (config.debugUnmatched && (raw.contains("$") || raw.contains("注文") || raw.contains("配達"))
+                && client.player != null) {
                 client.player.sendMessage(Text.literal("[Ledger 未一致] " + raw), false);
             }
             return;
         }
 
-        store.add(transaction);
+        store.add(tx);
 
         if (config.notifyOnRecord && client.player != null) {
-            client.player.sendMessage(Text.literal("[Ledger] " + transaction.type.label + " "
-                + transaction.item + " x" + transaction.quantity + " = " + Formats.money(transaction.total)), false);
+            client.player.sendMessage(Text.literal("[Ledger] " + tx.type.label + " "
+                + tx.item + " x" + tx.quantity
+                + (tx.total > 0 ? " = " + Formats.money(tx.total) : "")), false);
         }
     }
 }
