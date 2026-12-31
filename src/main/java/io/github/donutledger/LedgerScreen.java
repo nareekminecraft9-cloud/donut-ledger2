@@ -2,380 +2,213 @@ package io.github.donutledger;
 
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.text.Text;
 
-import java.io.IOException;
-import java.time.LocalDate;
-import java.time.ZoneId;
-import java.util.*;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
 
-/** Lunar Client 風ダークテーマの 10 ページ対応 GUI。 */
-public final class LedgerScreen extends Screen {
-    private enum Page {
-        DASHBOARD("Dashboard"),
-        AH("AH Trading"),
-        ORDER("ORDER Trading"),
-        ORDER_TO_AH("ORDER → AH"),
-        PROFIT_STATS("Profit Stats"),
-        ITEM_STATS("Item Stats"),
-        INVENTORY("Inventory"),
-        ACTIVE_ORDERS("Active Orders"),
-        HISTORY("History"),
-        SETTINGS("Settings");
+/** AH / ORDER の収支・FIFO在庫・注文状況を一覧表示する画面。 */
+public class LedgerScreen extends Screen {
+    private enum Tab {
+        OVERVIEW("概要"),
+        FIFO("FIFO在庫"),
+        ORDERS("注文"),
+        HISTORY("履歴");
 
         final String label;
-        Page(String label) { this.label = label; }
+
+        Tab(String label) {
+            this.label = label;
+        }
     }
 
     private enum Period {
-        TODAY("Today"), WEEK("7 Days"), MONTH("30 Days"), ALL("All Time");
+        ALL("全期間", 0L),
+        TODAY("24時間", 24L * 60L * 60L * 1000L),
+        WEEK("7日間", 7L * 24L * 60L * 60L * 1000L);
+
         final String label;
-        Period(String label) { this.label = label; }
+        final long durationMillis;
+
+        Period(String label, long durationMillis) {
+            this.label = label;
+            this.durationMillis = durationMillis;
+        }
     }
 
-    private Page page = Page.DASHBOARD;
+    private final Screen parent;
+    private final LedgerStore store;
+    private final LedgerConfig config;
+
+    private Tab tab = Tab.OVERVIEW;
     private Period period = Period.ALL;
-    private int scroll = 0;
-    private String historyFilter = "ALL";
-    private boolean sortNewest = true;
-    private String statusMsg = "";
+    private int scrollOffset = 0;
 
-    public LedgerScreen() {
+    private List<Transaction> transactions = List.of();
+    private FifoEngine.Result fifo = new FifoEngine.Result();
+    private LedgerStats.Summary stats = new LedgerStats.Summary();
+
+    public LedgerScreen(Screen parent, LedgerStore store, LedgerConfig config) {
         super(Text.literal("Donut Ledger"));
-    }
-
-    private long periodFrom() {
-        long now = System.currentTimeMillis();
-        return switch (period) {
-            case TODAY -> LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
-            case WEEK -> now - 7L * 24 * 3600 * 1000;
-            case MONTH -> now - 30L * 24 * 3600 * 1000;
-            case ALL -> 0L;
-        };
+        this.parent = parent;
+        this.store = store;
+        this.config = config;
     }
 
     @Override
-    public void render(DrawContext c, int mouseX, int mouseY, float delta) {
-        c.fill(0, 0, width, height, 0xCC07090F);
+    protected void init() {
+        reloadData();
 
-        int panelW = Math.min(860, width - 28);
-        int panelH = Math.min(500, height - 28);
-        int left = (width - panelW) / 2;
-        int top = (height - panelH) / 2;
-        int right = left + panelW;
-        int bottom = top + panelH;
-
-        c.fill(left - 1, top - 1, right + 1, bottom + 1, 0xFF2B3245);
-        c.fill(left, top, right, bottom, 0xFF0E111A);
-
-        int sideW = 148;
-        c.fill(left, top, left + sideW, bottom, 0xFF121622);
-        c.drawText(textRenderer, "DONUT LEDGER", left + 16, top + 18, 0xFFF3F6FC, false);
-        c.drawText(textRenderer, "v2.0  DonutSMP", left + 16, top + 31, 0xFF7B87FF, false);
-
-        Page[] pages = Page.values();
-        int navY = top + 56;
-        for (int i = 0; i < pages.length; i++) {
-            int y = navY + i * 32;
-            boolean sel = page == pages[i];
-            boolean hov = mouseX >= left + 8 && mouseX <= left + sideW - 8 && mouseY >= y && mouseY <= y + 26;
-            int bg = sel ? 0xFF282F4E : (hov ? 0xFF1B2133 : 0x00000000);
-            if (bg != 0) c.fill(left + 8, y, left + sideW - 8, y + 26, bg);
-            if (sel) c.fill(left + 8, y, left + 11, y + 26, 0xFF7C5CFF);
-            c.drawText(textRenderer, pages[i].label, left + 18, y + 9, sel ? 0xFFFFFFFF : 0xFFAAB4C8, false);
+        int topY = 12;
+        int x = 12;
+        for (Tab t : Tab.values()) {
+            addDrawableChild(ButtonWidget.builder(Text.literal(t.label), btn -> {
+                this.tab = t;
+                this.scrollOffset = 0;
+            }).dimensions(x, topY, 64, 20).build());
+            x += 68;
         }
 
-        int contentX = left + sideW + 16;
-        int contentW = panelW - sideW - 32;
-        c.drawText(textRenderer, page.label.toUpperCase(Locale.ROOT), contentX, top + 18, 0xFFF3F6FC, false);
-        c.drawText(textRenderer, "ESC Close", right - 68, top + 18, 0xFF7D879C, false);
-        if (!statusMsg.isEmpty()) {
-            c.drawText(textRenderer, statusMsg, contentX, bottom - 18, 0xFF8CE0A8, false);
-        }
+        int periodX = this.width - 12 - 64;
+        addDrawableChild(ButtonWidget.builder(Text.literal("期間: " + period.label), btn -> {
+            Period[] values = Period.values();
+            this.period = values[(this.period.ordinal() + 1) % values.length];
+            btn.setMessage(Text.literal("期間: " + this.period.label));
+            this.scrollOffset = 0;
+            reloadData();
+        }).dimensions(periodX, topY, 64, 20).build());
 
-        LedgerStore store = DonutLedgerClient.store();
-        FifoEngine.Result fifo = store.fifo();
-        LedgerStats.Summary stats = LedgerStats.compute(store.snapshot(), fifo, periodFrom());
-
-        int bodyY = top + 46;
-        int bodyH = panelH - 72;
-
-        switch (page) {
-            case DASHBOARD -> drawDashboard(c, contentX, bodyY, contentW, stats);
-            case AH -> drawTxList(c, contentX, bodyY, contentW, bodyH, filterList(store.snapshot(), "AH"));
-            case ORDER -> drawTxList(c, contentX, bodyY, contentW, bodyH, filterList(store.snapshot(), "ORDER"));
-            case ORDER_TO_AH -> drawRoutePage(c, contentX, bodyY, contentW, stats, store.snapshot());
-            case PROFIT_STATS -> drawProfitStats(c, contentX, bodyY, contentW, stats);
-            case ITEM_STATS -> drawItemStats(c, contentX, bodyY, contentW, bodyH, stats);
-            case INVENTORY -> drawInventory(c, contentX, bodyY, contentW, bodyH, fifo);
-            case ACTIVE_ORDERS -> drawOrders(c, contentX, bodyY, contentW, bodyH, fifo);
-            case HISTORY -> drawHistoryPage(c, contentX, bodyY, contentW, bodyH, store.snapshot(), mouseX, mouseY);
-            case SETTINGS -> drawSettings(c, contentX, bodyY, contentW, mouseX, mouseY);
-        }
-
-        super.render(c, mouseX, mouseY, delta);
+        int bottomY = this.height - 30;
+        addDrawableChild(ButtonWidget.builder(Text.literal("更新"), btn -> reloadData())
+            .dimensions(12, bottomY, 60, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("↑"), btn -> scrollOffset = Math.max(0, scrollOffset - 5))
+            .dimensions(78, bottomY, 32, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("↓"), btn -> scrollOffset += 5)
+            .dimensions(114, bottomY, 32, 20).build());
+        addDrawableChild(ButtonWidget.builder(Text.literal("閉じる"), btn -> close())
+            .dimensions(this.width - 72, bottomY, 60, 20).build());
     }
 
-    private void drawCard(DrawContext c, int x, int y, int w, String label, String val, int color) {
-        c.fill(x, y, x + w, y + 48, 0xFF171C2C);
-        c.fill(x, y, x + w, y + 2, 0xFF3E4B7A);
-        c.drawText(textRenderer, label, x + 8, y + 8, 0xFF8F9BB3, false);
-        c.drawText(textRenderer, val, x + 8, y + 26, color, false);
-    }
+    private void reloadData() {
+        List<Transaction> snapshot = store != null ? store.snapshot() : List.of();
+        List<Transaction> copy = new ArrayList<>(snapshot);
+        copy.sort(Comparator.comparingLong((Transaction t) -> t.timestamp).reversed());
+        this.transactions = copy;
 
-    private int profitColor(double v) {
-        return v > 0 ? 0xFF55E6A5 : (v < 0 ? 0xFFFF6B6B : 0xFFE2E8F0);
-    }
-
-    private void drawDashboard(DrawContext c, int x, int y, int w, LedgerStats.Summary s) {
-        int gap = 8;
-        int cw = (w - gap * 2) / 3;
-        drawCard(c, x, y, cw, "Total Revenue", Formats.money(s.revenue), 0xFF55E6A5);
-        drawCard(c, x + cw + gap, y, cw, "Total Expenses", Formats.money(s.expense), 0xFFF6C177);
-        drawCard(c, x + (cw + gap) * 2, y, cw, "Total Net Profit", Formats.signedMoney(s.netProfit), profitColor(s.netProfit));
-
-        int y2 = y + 58;
-        int cw4 = (w - gap * 3) / 4;
-        drawCard(c, x, y2, cw4, "AH Profit", Formats.signedMoney(s.ahProfit), profitColor(s.ahProfit));
-        drawCard(c, x + cw4 + gap, y2, cw4, "ORDER Profit", Formats.signedMoney(s.orderProfit), profitColor(s.orderProfit));
-        drawCard(c, x + (cw4 + gap) * 2, y2, cw4, "ORDER→AH", Formats.signedMoney(s.orderToAhProfit), profitColor(s.orderToAhProfit));
-        drawCard(c, x + (cw4 + gap) * 3, y2, cw4, "AH→ORDER", Formats.signedMoney(s.ahToOrderProfit), profitColor(s.ahToOrderProfit));
-
-        int y3 = y2 + 58;
-        drawCard(c, x, y3, cw, "Transactions", String.valueOf(s.totalTransactions), 0xFFE2E8F0);
-        drawCard(c, x + cw + gap, y3, cw, "Items Bought / Sold", s.totalItemsBought + " / " + s.totalItemsSold, 0xFFE2E8F0);
-        drawCard(c, x + (cw + gap) * 2, y3, cw, "Est. Inventory", s.currentInventoryQty + " (" + Formats.money(s.inventoryCost) + ")", 0xFF8AA4FF);
-
-        int y4 = y3 + 58;
-        drawCard(c, x, y4, cw, "Pending Orders", String.valueOf(s.pendingOrders), 0xFFE2E8F0);
-        drawCard(c, x + cw + gap, y4, cw, "Active AH Listings", String.valueOf(s.activeAhListings), 0xFFE2E8F0);
-        drawCard(c, x + (cw + gap) * 2, y4, cw, "Period", period.label, 0xFF7C5CFF);
-    }
-
-    private void drawRoutePage(DrawContext c, int x, int y, int w, LedgerStats.Summary s, List<Transaction> all) {
-        drawCard(c, x, y, w / 2 - 4, "ORDER → AH Profit", Formats.signedMoney(s.orderToAhProfit), profitColor(s.orderToAhProfit));
-        drawCard(c, x + w / 2 + 4, y, w / 2 - 4, "AH → ORDER Profit", Formats.signedMoney(s.ahToOrderProfit), profitColor(s.ahToOrderProfit));
-        List<Transaction> routeTx = new ArrayList<>();
-        for (Transaction t : all) {
-            if ("ORDER".equals(t.sourceChannel) && "AH".equals(t.destinationChannel)) routeTx.add(t);
-        }
-        drawTxList(c, x, y + 60, w, 300, routeTx);
-    }
-
-    private void drawProfitStats(DrawContext c, int x, int y, int w, LedgerStats.Summary s) {
-        c.fill(x, y, x + w, y + 26, 0xFF171C2C);
-        Period[] ps = Period.values();
-        int bw = w / ps.length;
-        for (int i = 0; i < ps.length; i++) {
-            boolean sel = period == ps[i];
-            c.fill(x + i * bw + 2, y + 2, x + (i + 1) * bw - 2, y + 24, sel ? 0xFF4C5BFF : 0xFF22293F);
-            c.drawCenteredTextWithShadow(textRenderer, ps[i].label, x + i * bw + bw / 2, y + 9, 0xFFFFFFFF);
-        }
-        drawDashboard(c, x, y + 36, w, s);
-    }
-
-    private void drawItemStats(DrawContext c, int x, int y, int w, int h, LedgerStats.Summary s) {
-        List<LedgerStats.ItemStat> list = s.itemsByProfit();
-        if (list.isEmpty()) {
-            c.drawText(textRenderer, "取引データがありません。", x, y + 10, 0xFF8F9BB3, false);
-            return;
-        }
-        int rowH = 26;
-        int maxRows = Math.max(1, h / rowH);
-        int start = Math.max(0, Math.min(scroll, Math.max(0, list.size() - maxRows)));
-        for (int i = 0; i < maxRows && start + i < list.size(); i++) {
-            LedgerStats.ItemStat st = list.get(start + i);
-            int ry = y + i * rowH;
-            c.fill(x, ry, x + w, ry + rowH - 3, 0xFF161B2B);
-            c.drawText(textRenderer, Formats.truncate(st.name, 22), x + 8, ry + 7, 0xFFE2E8F0, false);
-            c.drawText(textRenderer, "B:" + st.boughtQty + " S:" + st.soldQty + " Inv:" + st.currentInventory, x + 160, ry + 7, 0xFF9AA5B8, false);
-            c.drawText(textRenderer, Formats.signedMoney(st.realizedProfit), x + w - 95, ry + 7, profitColor(st.realizedProfit), false);
-        }
-    }
-
-    private void drawInventory(DrawContext c, int x, int y, int w, int h, FifoEngine.Result fifo) {
-        c.drawText(textRenderer, "※取引履歴に基づく推定在庫（FIFO残ロット）", x, y, 0xFFF6C177, false);
-        List<InventoryLot> lots = fifo.activeLots;
-        if (lots.isEmpty()) {
-            c.drawText(textRenderer, "在庫ロットはありません。", x, y + 20, 0xFF8F9BB3, false);
-            return;
-        }
-        int rowH = 26;
-        int start = Math.max(0, Math.min(scroll, Math.max(0, lots.size() - 1)));
-        for (int i = 0; i < (h - 20) / rowH && start + i < lots.size(); i++) {
-            InventoryLot lot = lots.get(start + i);
-            int ry = y + 20 + i * rowH;
-            c.fill(x, ry, x + w, ry + rowH - 3, 0xFF161B2B);
-            c.drawText(textRenderer, Formats.truncate(lot.item, 22) + " [" + lot.source + "]", x + 8, ry + 7, 0xFFE2E8F0, false);
-            c.drawText(textRenderer, "残" + lot.remainingQty + "/" + lot.originalQty + "  @" + Formats.money(lot.unitCost), x + 220, ry + 7, 0xFF9AA5B8, false);
-            c.drawText(textRenderer, Formats.money(lot.unitCost * lot.remainingQty), x + w - 90, ry + 7, 0xFF8AA4FF, false);
-        }
-    }
-
-    private void drawOrders(DrawContext c, int x, int y, int w, int h, FifoEngine.Result fifo) {
-        List<OrderRecord> orders = fifo.orders;
-        if (orders.isEmpty()) {
-            c.drawText(textRenderer, "記録された ORDER はありません。", x, y + 10, 0xFF8F9BB3, false);
-            return;
-        }
-        int rowH = 28;
-        for (int i = 0; i < orders.size() && i < h / rowH; i++) {
-            OrderRecord o = orders.get(orders.size() - 1 - i);
-            int ry = y + i * rowH;
-            c.fill(x, ry, x + w, ry + rowH - 3, 0xFF161B2B);
-            c.drawText(textRenderer, "[" + o.status.label + "] " + Formats.truncate(o.item, 20), x + 8, ry + 8, 0xFFE2E8F0, false);
-            c.drawText(textRenderer, o.deliveredQty + "/" + o.orderedQty + " (残 " + o.remainingQty() + ")", x + 240, ry + 8, 0xFF9AA5B8, false);
-            c.drawText(textRenderer, Formats.shortTime(o.createdAt), x + w - 88, ry + 8, 0xFF7D879C, false);
-        }
-    }
-
-    private void drawHistoryPage(DrawContext c, int x, int y, int w, int h, List<Transaction> all, int mx, int my) {
-        String[] filters = {"ALL", "AH", "ORDER", "BUY", "SELL"};
-        int bw = 72;
-        for (int i = 0; i < filters.length; i++) {
-            boolean sel = historyFilter.equals(filters[i]);
-            c.fill(x + i * (bw + 4), y, x + i * (bw + 4) + bw, y + 20, sel ? 0xFF4C5BFF : 0xFF1D2436);
-            c.drawCenteredTextWithShadow(textRenderer, filters[i], x + i * (bw + 4) + bw / 2, y + 6, 0xFFFFFFFF);
-        }
-        c.fill(x + w - 88, y, x + w, y + 20, 0xFF22293F);
-        c.drawCenteredTextWithShadow(textRenderer, sortNewest ? "Newest ↓" : "Oldest ↑", x + w - 44, y + 6, 0xFFFFFFFF);
-        drawTxList(c, x, y + 28, w, h - 28, filterList(all, historyFilter));
-    }
-
-    private List<Transaction> filterList(List<Transaction> all, String mode) {
-        List<Transaction> out = new ArrayList<>();
-        for (Transaction t : all) {
-            if (t == null || t.type == null) continue;
-            boolean ok = switch (mode) {
-                case "AH" -> t.type.isAh();
-                case "ORDER" -> t.type.isOrder();
-                case "BUY" -> t.type.isPurchase();
-                case "SELL" -> t.type.isSale();
-                default -> true;
-            };
-            if (ok) out.add(t);
-        }
-        if (sortNewest) Collections.reverse(out);
-        return out;
-    }
-
-    private void drawTxList(DrawContext c, int x, int y, int w, int h, List<Transaction> list) {
-        if (list.isEmpty()) {
-            c.drawText(textRenderer, "該当する取引はありません。", x, y + 10, 0xFF8F9BB3, false);
-            return;
-        }
-        int rowH = 26;
-        int maxRows = Math.max(1, h / rowH);
-        int start = Math.max(0, Math.min(scroll, Math.max(0, list.size() - maxRows)));
-        for (int i = 0; i < maxRows && start + i < list.size(); i++) {
-            Transaction t = list.get(start + i);
-            int ry = y + i * rowH;
-            c.fill(x, ry, x + w, ry + rowH - 3, 0xFF161B2B);
-            c.drawText(textRenderer, Formats.shortTime(t.timestamp) + " [" + t.type.label + "] "
-                + Formats.truncate(t.item, 18) + " x" + t.quantity, x + 8, ry + 7, 0xFFE2E8F0, false);
-            c.drawText(textRenderer, Formats.money(t.total), x + w - 95, ry + 7,
-                t.type.isSale() ? 0xFF55E6A5 : (t.type.isPurchase() ? 0xFFF6C177 : 0xFF9AA5B8), false);
-        }
-    }
-
-    private void drawSettings(DrawContext c, int x, int y, int w, int mx, int my) {
-        LedgerConfig cfg = DonutLedgerClient.config();
-        drawToggle(c, x, y, w, "Automatic Tracking", cfg.autoTracking);
-        drawToggle(c, x, y + 34, w, "Record Notifications", cfg.notifyOnRecord);
-        drawToggle(c, x, y + 68, w, "Debug Mode (Unmatched)", cfg.debugUnmatched);
-        drawToggle(c, x, y + 102, w, "Unmatched Message Logging", cfg.logUnmatchedToFile);
-        c.fill(x, y + 144, x + 160, y + 170, 0xFF3E4B7A);
-        c.drawCenteredTextWithShadow(textRenderer, "Export CSV", x + 80, y + 153, 0xFFFFFFFF);
-    }
-
-    private void drawToggle(DrawContext c, int x, int y, int w, String label, boolean on) {
-        c.fill(x, y, x + w, y + 28, 0xFF171C2C);
-        c.drawText(textRenderer, label, x + 12, y + 10, 0xFFE2E8F0, false);
-        c.fill(x + w - 58, y + 5, x + w - 10, y + 23, on ? 0xFF2E8B67 : 0xFF474E61);
-        c.drawCenteredTextWithShadow(textRenderer, on ? "ON" : "OFF", x + w - 34, y + 10, 0xFFFFFFFF);
+        this.fifo = FifoEngine.recalculate(snapshot);
+        long fromMillis = period.durationMillis == 0L
+            ? 0L
+            : Math.max(0L, System.currentTimeMillis() - period.durationMillis);
+        this.stats = LedgerStats.compute(snapshot, fromMillis);
     }
 
     @Override
-    public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
-        scroll = Math.max(0, scroll - (int) Math.signum(verticalAmount) * 2);
-        return true;
+    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        renderBackground(context, mouseX, mouseY, delta);
+        super.render(context, mouseX, mouseY, delta);
+
+        int y = 44;
+        int left = 16;
+
+        switch (tab) {
+            case OVERVIEW -> renderOverview(context, left, y);
+            case FIFO -> renderFifo(context, left, y);
+            case ORDERS -> renderOrders(context, left, y);
+            case HISTORY -> renderHistory(context, left, y);
+        }
+    }
+
+    private void renderOverview(DrawContext context, int x, int startY) {
+        List<String> lines = List.of(
+            "取引件数: " + stats.total() + " (AH買 " + stats.ahPurchases + " / AH売 " + stats.ahSales
+                + " / Ord置 " + stats.ordersPlaced + " / Ord買 " + stats.ordersBought + " / Ord売 " + stats.ordersSold + ")",
+            "収入: " + formatMoney(stats.income) + " / 支出: " + formatMoney(stats.expense) + " / 純利益: " + formatMoney(stats.net),
+            "アイテム損益合計: +" + formatMoney(stats.profits) + " / -" + formatMoney(stats.losses),
+            "FIFO 実現利益合計: " + formatMoney(fifo.totalRealizedProfit),
+            "  AH→AH: " + formatMoney(fifo.ahToAhProfit)
+                + "  AH→ORDER: " + formatMoney(fifo.ahToOrderProfit)
+                + "  ORDER→AH: " + formatMoney(fifo.orderToAhProfit)
+                + "  ORDER→ORDER: " + formatMoney(fifo.orderToOrderProfit),
+            "現在庫数量: " + fifo.currentInventoryQty + " / 在庫原価: " + formatMoney(fifo.inventoryCost),
+            "未完了 ORDER (概算): " + formatMoney(stats.pendingOrders) + " (件数: " + fifo.pendingOrdersCount + ")",
+            "出品中 AH (推定): " + fifo.activeAhListingsCount
+        );
+        drawLines(context, x, startY, lines);
+    }
+
+    private void renderFifo(DrawContext context, int x, int startY) {
+        List<String> lines = new ArrayList<>();
+        lines.add("ロット数: " + fifo.activeLots.size() + " / 合計数量: " + fifo.currentInventoryQty
+            + " / 原価: " + formatMoney(fifo.inventoryCost));
+        for (InventoryLot lot : fifo.activeLots) {
+            lines.add(String.format(Locale.ROOT, "[%s] %s: %d/%d @ %s",
+                lot.source,
+                lot.item,
+                lot.remainingQty,
+                lot.originalQty,
+                formatMoney(lot.unitCost)));
+        }
+        drawLines(context, x, startY, lines);
+    }
+
+    private void renderOrders(DrawContext context, int x, int startY) {
+        List<String> lines = new ArrayList<>();
+        lines.add("注文記録数: " + fifo.orders.size() + " / 未完了: " + fifo.pendingOrdersCount);
+        for (OrderRecord order : fifo.orders) {
+            lines.add(String.format(Locale.ROOT, "%s [%s] %s: %d/%d @ %s",
+                order.id,
+                order.status.label,
+                order.item,
+                order.deliveredQty,
+                order.orderedQty,
+                formatMoney(order.unitPrice)));
+        }
+        drawLines(context, x, startY, lines);
+    }
+
+    private void renderHistory(DrawContext context, int x, int startY) {
+        List<String> lines = new ArrayList<>();
+        for (Transaction t : transactions) {
+            lines.add(String.format(Locale.ROOT, "%s [%s] %s x%d (%s) 利益:%s",
+                Formats.time(t.timestamp),
+                t.type.label,
+                t.item,
+                t.quantity,
+                formatMoney(t.total),
+                formatMoney(t.realizedProfit)));
+        }
+        drawLines(context, x, startY, lines);
+    }
+
+    private void drawLines(DrawContext context, int x, int startY, List<String> lines) {
+        int maxRows = Math.max(1, (this.height - startY - 40) / 12);
+        int clampedOffset = Math.min(scrollOffset, Math.max(0, lines.size() - maxRows));
+        scrollOffset = clampedOffset;
+
+        int end = Math.min(lines.size(), clampedOffset + maxRows);
+        int y = startY;
+        for (int i = clampedOffset; i < end; i++) {
+            context.drawTextWithShadow(this.textRenderer, lines.get(i), x, y, 0xFFFFFF);
+            y += 12;
+        }
+    }
+
+    private static String formatMoney(double value) {
+        return Formats.money(value);
+    }
+
+    private static String formatMoney(BigDecimal value) {
+        return Formats.money(value == null ? 0.0 : value.doubleValue());
     }
 
     @Override
-    public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (button != 0) return super.mouseClicked(mouseX, mouseY, button);
-        int panelW = Math.min(860, width - 28);
-        int panelH = Math.min(500, height - 28);
-        int left = (width - panelW) / 2;
-        int top = (height - panelH) / 2;
-        int sideW = 148;
-        int contentX = left + sideW + 16;
-        int contentW = panelW - sideW - 32;
-        int bodyY = top + 46;
-
-        int navY = top + 56;
-        Page[] pages = Page.values();
-        for (int i = 0; i < pages.length; i++) {
-            int y = navY + i * 32;
-            if (mouseX >= left + 8 && mouseX <= left + sideW - 8 && mouseY >= y && mouseY <= y + 26) {
-                page = pages[i];
-                scroll = 0;
-                return true;
-            }
+    public void close() {
+        if (this.client != null) {
+            this.client.setScreen(parent);
         }
-
-        if (page == Page.SETTINGS) {
-            LedgerConfig cfg = DonutLedgerClient.config();
-            if (hit(mouseX, mouseY, contentX, bodyY, contentW, 28)) { cfg.autoTracking = !cfg.autoTracking; DonutLedgerClient.saveConfig(); return true; }
-            if (hit(mouseX, mouseY, contentX, bodyY + 34, contentW, 28)) { cfg.notifyOnRecord = !cfg.notifyOnRecord; DonutLedgerClient.saveConfig(); return true; }
-            if (hit(mouseX, mouseY, contentX, bodyY + 68, contentW, 28)) { cfg.debugUnmatched = !cfg.debugUnmatched; DonutLedgerClient.saveConfig(); return true; }
-            if (hit(mouseX, mouseY, contentX, bodyY + 102, contentW, 28)) { cfg.logUnmatchedToFile = !cfg.logUnmatchedToFile; DonutLedgerClient.saveConfig(); return true; }
-            if (hit(mouseX, mouseY, contentX, bodyY + 144, 160, 26)) {
-                try {
-                    DonutLedgerClient.store().exportCsv();
-                    statusMsg = "CSV exported successfully.";
-                } catch (IOException e) {
-                    statusMsg = "CSV export failed: " + e.getMessage();
-                }
-                return true;
-            }
-        }
-
-        if (page == Page.PROFIT_STATS && mouseY >= bodyY && mouseY <= bodyY + 26) {
-            Period[] ps = Period.values();
-            int bw = contentW / ps.length;
-            int idx = (int) ((mouseX - contentX) / bw);
-            if (idx >= 0 && idx < ps.length) {
-                period = ps[idx];
-                return true;
-            }
-        }
-
-        if (page == Page.HISTORY && mouseY >= bodyY && mouseY <= bodyY + 20) {
-            String[] filters = {"ALL", "AH", "ORDER", "BUY", "SELL"};
-            for (int i = 0; i < filters.length; i++) {
-                if (hit(mouseX, mouseY, contentX + i * 76, bodyY, 72, 20)) {
-                    historyFilter = filters[i];
-                    scroll = 0;
-                    return true;
-                }
-            }
-            if (hit(mouseX, mouseY, contentX + contentW - 88, bodyY, 88, 20)) {
-                sortNewest = !sortNewest;
-                scroll = 0;
-                return true;
-            }
-        }
-
-        return super.mouseClicked(mouseX, mouseY, button);
-    }
-
-    private static boolean hit(double mx, double my, int x, int y, int w, int h) {
-        return mx >= x && mx <= x + w && my >= y && my <= y + h;
-    }
-
-    @Override
-    public boolean shouldPause() {
-        return false;
     }
 }
