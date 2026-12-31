@@ -5,6 +5,7 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.command.CommandRegistryAccess;
 import net.minecraft.command.CommandSource;
 import net.minecraft.text.Text;
@@ -23,7 +24,13 @@ public final class LedgerCommands {
     public static void register(CommandDispatcher<FabricClientCommandSource> dispatcher,
                                 CommandRegistryAccess registryAccess) {
         dispatcher.register(ClientCommandManager.literal("ledger")
-            .executes(ctx -> summary(ctx.getSource(), "all"))
+            .executes(ctx -> openGui(ctx.getSource()))
+
+            .then(ClientCommandManager.literal("gui")
+                .executes(ctx -> openGui(ctx.getSource())))
+
+            .then(ClientCommandManager.literal("menu")
+                .executes(ctx -> openGui(ctx.getSource())))
 
             .then(ClientCommandManager.literal("summary")
                 .executes(ctx -> summary(ctx.getSource(), "all"))
@@ -58,6 +65,14 @@ public final class LedgerCommands {
                 .executes(ctx -> debug(ctx.getSource(), !DonutLedgerClient.config().debugUnmatched))
                 .then(ClientCommandManager.literal("on").executes(ctx -> debug(ctx.getSource(), true)))
                 .then(ClientCommandManager.literal("off").executes(ctx -> debug(ctx.getSource(), false)))));
+    }
+
+    private static int openGui(FabricClientCommandSource source) {
+        MinecraftClient client = source.getClient();
+        client.execute(() -> client.setScreen(
+            new LedgerScreen(client.currentScreen, DonutLedgerClient.store(), DonutLedgerClient.config())
+        ));
+        return 1;
     }
 
     private static void say(FabricClientCommandSource source, String line) {
