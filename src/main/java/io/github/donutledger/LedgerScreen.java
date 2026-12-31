@@ -55,6 +55,8 @@ public class LedgerScreen extends Screen {
     private int scrollOffset = 0;
 
     private List<TxRow> rows = new ArrayList<>();
+    private int rawStoreCount = 0;
+    private String storeSource = "none";
     private int lastKnownCount = -1;
     private long lastKnownMaxTs = Long.MIN_VALUE;
 
@@ -81,15 +83,14 @@ public class LedgerScreen extends Screen {
         int y = 42;
         for (Tab t : Tab.values()) {
             boolean active = t == currentTab;
-            ButtonWidget btn = ButtonWidget.builder(
+            addDrawableChild(ButtonWidget.builder(
                 Text.literal((active ? "▸ " : "") + t.label),
                 b -> {
                     currentTab = t;
                     scrollOffset = 0;
                     init();
                 }
-            ).dimensions(10, y, sidebarW - 20, 20).build();
-            addDrawableChild(btn);
+            ).dimensions(10, y, sidebarW - 20, 20).build());
             y += 24;
         }
 
@@ -109,7 +110,7 @@ public class LedgerScreen extends Screen {
             b -> {
                 DonutLedgerClient.reload();
                 refreshData();
-                statusBanner = "再読み込み完了 (" + rows.size() + "件)";
+                statusBanner = "再読み込み: store=" + rawStoreCount + " / 表示=" + rows.size();
             }
         ).dimensions(rightStart + 86, topY, 46, 20).build());
 
@@ -145,10 +146,7 @@ public class LedgerScreen extends Screen {
 
             addDrawableChild(ButtonWidget.builder(
                 Text.literal("CSVエクスポート"),
-                b -> {
-                    String msg = invokeExportCsv();
-                    statusBanner = msg != null ? msg : "CSV出力を実行しました";
-                }
+                b -> statusBanner = invokeExportCsv()
             ).dimensions(sx + 190, sy, 150, 20).build());
         }
     }
@@ -189,9 +187,10 @@ public class LedgerScreen extends Screen {
         ctx.fill(0, 34, width, 35, COL_BORDER);
 
         ctx.drawTextWithShadow(textRenderer, Text.literal("DonutLedger"), 12, 14, COL_ACCENT);
-        if (!statusBanner.isEmpty()) {
-            ctx.drawTextWithShadow(textRenderer, Text.literal(statusBanner), sidebarW + 12, 15, COL_MUTED);
-        }
+        String diag = statusBanner.isEmpty()
+            ? ("src=" + storeSource + " raw=" + rawStoreCount + " view=" + rows.size())
+            : statusBanner;
+        ctx.drawTextWithShadow(textRenderer, Text.literal(diag), sidebarW + 12, 15, COL_MUTED);
 
         int contentX = sidebarW + 12;
         int contentY = 44;
@@ -243,14 +242,14 @@ public class LedgerScreen extends Screen {
     private void renderFifoTab(DrawContext ctx, int x, int y, int w, int h) {
         drawCard(ctx, x, y, w, h);
         ctx.drawTextWithShadow(textRenderer, Text.literal("FIFO 在庫サマリー: " + inventoryQty + "個 / 原価 " + formatMoney(inventoryCost)), x + 10, y + 10, COL_TEXT);
-        List<TxRow> buys = rows.stream().filter(r -> r.type.contains("BUY")).toList();
+        List<TxRow> buys = rows.stream().filter(r -> r.kind == Kind.BUY).toList();
         drawTradeTable(ctx, x + 10, y + 28, w - 20, h - 38, buys);
     }
 
     private void renderOrdersTab(DrawContext ctx, int x, int y, int w, int h) {
         drawCard(ctx, x, y, w, h);
-        ctx.drawTextWithShadow(textRenderer, Text.literal("注文（未完了目安: " + openOrders + "件）"), x + 10, y + 10, COL_TEXT);
-        List<TxRow> orders = rows.stream().filter(r -> r.type.contains("ORDER")).toList();
+        ctx.drawTextWithShadow(textRenderer, Text.literal("注文（件数: " + openOrders + "件）"), x + 10, y + 10, COL_TEXT);
+        List<TxRow> orders = rows.stream().filter(r -> r.kind == Kind.ORDER).toList();
         drawTradeTable(ctx, x + 10, y + 28, w - 20, h - 38, orders);
     }
 
@@ -264,7 +263,8 @@ public class LedgerScreen extends Screen {
         drawCard(ctx, x, y, w, h);
         ctx.drawTextWithShadow(textRenderer, Text.literal("設定・エクスポート"), x + 10, y + 10, COL_TEXT);
         ctx.drawTextWithShadow(textRenderer, Text.literal("保存先: config/donutledger/transactions.json"), x + 10, y + 66, COL_MUTED);
-        ctx.drawTextWithShadow(textRenderer, Text.literal("収入合計: " + formatMoney(totalIncome) + " / 支出合計: " + formatMoney(totalExpense)), x + 10, y + 84, COL_MUTED);
+        ctx.drawTextWithShadow(textRenderer, Text.literal("取得元: " + storeSource + " (raw=" + rawStoreCount + ")"), x + 10, y + 84, COL_MUTED);
+        ctx.drawTextWithShadow(textRenderer, Text.literal("収入合計: " + formatMoney(totalIncome) + " / 支出合計: " + formatMoney(totalExpense)), x + 10, y + 102, COL_MUTED);
     }
 
     private void drawKpiCard(DrawContext ctx, int x, int y, int w, int h, String title, String val, int valColor) {
@@ -294,9 +294,7 @@ public class LedgerScreen extends Screen {
         asc.sort(Comparator.comparingLong(r -> r.timestamp));
 
         double[] cum = new double[asc.size()];
-        double running = 0;
-        double minV = 0;
-        double maxV = 0;
+        double running = 0, minV = 0, maxV = 0;
         for (int i = 0; i < asc.size(); i++) {
             running += asc.get(i).signedAmount;
             cum[i] = running;
@@ -312,8 +310,7 @@ public class LedgerScreen extends Screen {
             int py = y + h - 2 - (int) (norm * (h - 6));
 
             int fillTop = Math.min(py, y + h - 2);
-            int fillH = Math.max(0, (y + h - 2) - fillTop);
-            if (fillH > 0) {
+            if (y + h - 2 > fillTop) {
                 ctx.fill(px, fillTop, px + 2, y + h - 1, 0x3322C55E);
             }
             ctx.fill(px - 1, py - 1, px + 2, py + 2, COL_ACCENT);
@@ -374,7 +371,7 @@ public class LedgerScreen extends Screen {
         for (int i = start; i < Math.min(list.size(), start + maxRows); i++) {
             TxRow r = list.get(i);
             int amtColor = r.signedAmount >= 0 ? COL_ACCENT : COL_LOSS;
-            ctx.drawTextWithShadow(textRenderer, Text.literal(r.type), x, drawY, COL_TEXT);
+            ctx.drawTextWithShadow(textRenderer, Text.literal(r.typeLabel), x, drawY, COL_TEXT);
             ctx.drawTextWithShadow(textRenderer, Text.literal(trimText(r.item, 26)), x + 84, drawY, COL_TEXT);
             ctx.drawTextWithShadow(textRenderer, Text.literal(String.valueOf(r.qty)), x + Math.max(160, w - 150), drawY, COL_MUTED);
             ctx.drawTextWithShadow(textRenderer, Text.literal(formatMoney(r.signedAmount)), x + Math.max(200, w - 95), drawY, amtColor);
@@ -385,7 +382,10 @@ public class LedgerScreen extends Screen {
     private void refreshData() {
         LedgerStore store = DonutLedgerClient.store();
         List<TxRow> all = store != null ? loadRowsFromStore(store) : List.of();
-        long cutoff = period.millis > 0 ? System.currentTimeMillis() - period.millis : Long.MIN_VALUE;
+        rawStoreCount = all.size();
+
+        long now = System.currentTimeMillis();
+        long cutoff = period.millis > 0 ? now - period.millis : Long.MIN_VALUE;
 
         List<TxRow> filtered = new ArrayList<>();
         totalIncome = 0;
@@ -398,51 +398,73 @@ public class LedgerScreen extends Screen {
         openOrders = 0;
 
         for (TxRow r : all) {
-            if (r.timestamp < cutoff) continue;
+            long tsMs = normalizeMillis(r.timestamp);
+            if (tsMs < cutoff) continue;
             filtered.add(r);
-            if (r.type.contains("SELL")) {
-                totalIncome += Math.abs(r.total);
+
+            double amt = Math.abs(r.total);
+            if (r.kind == Kind.SELL) {
+                totalIncome += amt;
                 winCount++;
-                realizedProfit += Math.abs(r.total);
-            } else if (r.type.contains("BUY")) {
-                totalExpense += Math.abs(r.total);
+                realizedProfit += amt;
+            } else if (r.kind == Kind.BUY) {
+                totalExpense += amt;
                 lossCount++;
                 inventoryQty += Math.max(1, r.qty);
-                inventoryCost += Math.abs(r.total);
-                realizedProfit -= Math.abs(r.total);
-            } else if (r.type.contains("ORDER")) {
+                inventoryCost += amt;
+                realizedProfit -= amt;
+            } else if (r.kind == Kind.ORDER) {
                 openOrders++;
             }
         }
 
-        filtered.sort((a, b) -> Long.compare(b.timestamp, a.timestamp));
+        filtered.sort((a, b) -> Long.compare(normalizeMillis(b.timestamp), normalizeMillis(a.timestamp)));
         rows = filtered;
         lastKnownCount = all.size();
-        lastKnownMaxTs = all.stream().mapToLong(r -> r.timestamp).max().orElse(Long.MIN_VALUE);
+        lastKnownMaxTs = all.stream().mapToLong(r -> normalizeMillis(r.timestamp)).max().orElse(Long.MIN_VALUE);
+    }
+
+    private static long normalizeMillis(long ts) {
+        if (ts > 0 && ts < 10_000_000_000L) {
+            return ts * 1000L;
+        }
+        return ts;
     }
 
     private List<TxRow> loadRowsFromStore(LedgerStore store) {
         List<TxRow> out = new ArrayList<>();
         Object rawList = null;
-        for (String methodName : List.of("transactions", "getTransactions", "all", "getAll")) {
+        String src = "none";
+
+        for (String methodName : List.of("all", "getAll", "transactions", "getTransactions", "records", "entries")) {
             try {
                 Method m = store.getClass().getMethod(methodName);
-                rawList = m.invoke(store);
-                if (rawList != null) break;
+                Object v = m.invoke(store);
+                if (v instanceof Iterable<?>) {
+                    rawList = v;
+                    src = "m:" + methodName;
+                    break;
+                }
             } catch (Exception ignored) {
             }
         }
         if (rawList == null) {
-            for (String fieldName : List.of("transactions", "entries", "records")) {
+            for (String fieldName : List.of("transactions", "records", "entries", "items")) {
                 try {
                     Field f = store.getClass().getDeclaredField(fieldName);
                     f.setAccessible(true);
-                    rawList = f.get(store);
-                    if (rawList != null) break;
+                    Object v = f.get(store);
+                    if (v instanceof Iterable<?>) {
+                        rawList = v;
+                        src = "f:" + fieldName;
+                        break;
+                    }
                 } catch (Exception ignored) {
                 }
             }
         }
+
+        storeSource = src;
         if (rawList instanceof Iterable<?> it) {
             for (Object item : it) {
                 TxRow row = toRow(item);
@@ -454,13 +476,43 @@ public class LedgerScreen extends Screen {
 
     private TxRow toRow(Object tx) {
         if (tx == null) return null;
-        long ts = readLong(tx, List.of("timestamp", "time", "createdAt"), System.currentTimeMillis());
-        String type = String.valueOf(readObj(tx, List.of("type", "txType"), "TX"));
-        String item = String.valueOf(readObj(tx, List.of("item", "itemName"), "Unknown"));
+        long ts = readLong(tx, List.of("timestamp", "time", "createdAt", "ts"), System.currentTimeMillis());
+        Object rawType = readObj(tx, List.of("type", "txType", "kind"), "TX");
+        String typeName = rawType != null ? rawType.toString() : "TX";
+        String label = readLabel(rawType, typeName);
+        Kind kind = classifyKind(typeName, label);
+
+        String item = String.valueOf(readObj(tx, List.of("item", "itemName", "name"), "Unknown"));
         int qty = (int) readLong(tx, List.of("quantity", "qty", "count"), 1);
         double total = readDouble(tx, List.of("total", "amount", "price"), 0.0);
-        double signed = type.contains("SELL") ? Math.abs(total) : (type.contains("BUY") ? -Math.abs(total) : 0.0);
-        return new TxRow(ts, type, item, qty, total, signed);
+        double signed = kind == Kind.SELL ? Math.abs(total) : (kind == Kind.BUY ? -Math.abs(total) : 0.0);
+        return new TxRow(ts, kind, label, item, qty, total, signed);
+    }
+
+    private String readLabel(Object rawType, String fallback) {
+        if (rawType != null) {
+            try {
+                Field f = rawType.getClass().getField("label");
+                Object v = f.get(rawType);
+                if (v != null) return String.valueOf(v);
+            } catch (Exception ignored) {
+            }
+        }
+        return fallback;
+    }
+
+    private Kind classifyKind(String typeName, String label) {
+        String s = (typeName + " " + label).toUpperCase(Locale.ROOT);
+        if (s.contains("SELL") || s.contains("SOLD") || label.contains("売却") || label.contains("売")) {
+            return Kind.SELL;
+        }
+        if (s.contains("BUY") || s.contains("BOUGHT") || label.contains("購入") || label.contains("買")) {
+            return Kind.BUY;
+        }
+        if (s.contains("ORDER") || s.contains("LIST") || label.contains("注文") || label.contains("出品")) {
+            return Kind.ORDER;
+        }
+        return Kind.OTHER;
     }
 
     private Object readObj(Object target, List<String> names, Object fallback) {
@@ -475,20 +527,24 @@ public class LedgerScreen extends Screen {
                 return f.get(target);
             } catch (Exception ignored) {
             }
+            try {
+                Field f = target.getClass().getDeclaredField(n);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (Exception ignored) {
+            }
         }
         return fallback;
     }
 
     private long readLong(Object target, List<String> names, long fallback) {
         Object v = readObj(target, names, null);
-        if (v instanceof Number n) return n.longValue();
-        return fallback;
+        return v instanceof Number n ? n.longValue() : fallback;
     }
 
     private double readDouble(Object target, List<String> names, double fallback) {
         Object v = readObj(target, names, null);
-        if (v instanceof Number n) return n.doubleValue();
-        return fallback;
+        return v instanceof Number n ? n.doubleValue() : fallback;
     }
 
     private boolean invokeStoreUndo() {
@@ -540,5 +596,7 @@ public class LedgerScreen extends Screen {
         return sign + String.format(Locale.ROOT, "$%.2f", abs);
     }
 
-    private record TxRow(long timestamp, String type, String item, int qty, double total, double signedAmount) {}
+    private enum Kind { BUY, SELL, ORDER, OTHER }
+
+    private record TxRow(long timestamp, Kind kind, String typeLabel, String item, int qty, double total, double signedAmount) {}
 }
