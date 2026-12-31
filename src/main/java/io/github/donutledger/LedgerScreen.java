@@ -90,6 +90,10 @@ public class LedgerScreen extends Screen {
         this();
     }
 
+    public LedgerScreen(Screen parent, LedgerStore store, LedgerConfig config) {
+        this();
+    }
+
     @Override
     protected void init() {
         clearChildren();
