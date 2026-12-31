@@ -9,6 +9,7 @@ import net.minecraft.text.Text;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 
@@ -28,7 +29,7 @@ public class DonutLedgerClient implements ClientModInitializer {
         config = LedgerConfig.load(configDir);
         store = new LedgerStore(configDir);
         store.load();
-        parser = new ChatTransactionParser();
+        parser = createParser(config);
 
         ClientCommandRegistrationCallback.EVENT.register(LedgerCommands::register);
 
@@ -54,15 +55,34 @@ public class DonutLedgerClient implements ClientModInitializer {
             store = new LedgerStore(configDir);
         }
         store.load();
-        if (parser == null) {
-            parser = new ChatTransactionParser();
-        }
+        parser = createParser(config);
     }
 
     public static void setDebug(boolean enabled) {
         if (config != null) {
             config.debugUnmatched = enabled;
             saveConfig(config, configDir);
+        }
+    }
+
+    private static ChatTransactionParser createParser(LedgerConfig cfg) {
+        try {
+            if (cfg != null) {
+                Constructor<ChatTransactionParser> c =
+                    ChatTransactionParser.class.getConstructor(LedgerConfig.class);
+                return c.newInstance(cfg);
+            }
+        } catch (NoSuchMethodException ignored) {
+        } catch (Exception e) {
+            LOG.error("ChatTransactionParser(LedgerConfig) の生成に失敗しました", e);
+        }
+
+        try {
+            Constructor<ChatTransactionParser> c = ChatTransactionParser.class.getConstructor();
+            return c.newInstance();
+        } catch (Exception e) {
+            LOG.error("ChatTransactionParser() の生成に失敗しました", e);
+            return null;
         }
     }
 
@@ -103,8 +123,12 @@ public class DonutLedgerClient implements ClientModInitializer {
             }
 
             if (parser == null) {
-                parser = new ChatTransactionParser();
+                parser = createParser(config);
             }
+            if (parser == null) {
+                return;
+            }
+
             Transaction tx = parser.parse(plain, System.currentTimeMillis());
             if (tx != null) {
                 store.add(tx);
