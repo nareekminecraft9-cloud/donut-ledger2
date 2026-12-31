@@ -9,22 +9,26 @@ import net.minecraft.text.Text;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 
 public class DonutLedgerClient implements ClientModInitializer {
     public static final String MOD_ID = "donutledger";
     public static final Logger LOG = LoggerFactory.getLogger(MOD_ID);
 
+    private static Path configDir;
     private static LedgerConfig config;
     private static LedgerStore store;
+    private static ChatTransactionParser parser;
     private static boolean handlingMessage = false;
 
     @Override
     public void onInitializeClient() {
-        Path configDir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
+        configDir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
         config = LedgerConfig.load(configDir);
         store = new LedgerStore(configDir);
         store.load();
+        parser = new ChatTransactionParser();
 
         ClientCommandRegistrationCallback.EVENT.register(LedgerCommands::register);
 
@@ -42,18 +46,44 @@ public class DonutLedgerClient implements ClientModInitializer {
     }
 
     public static void reload() {
-        Path configDir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
+        if (configDir == null) {
+            configDir = FabricLoader.getInstance().getConfigDir().resolve(MOD_ID);
+        }
         config = LedgerConfig.load(configDir);
         if (store == null) {
             store = new LedgerStore(configDir);
         }
         store.load();
+        if (parser == null) {
+            parser = new ChatTransactionParser();
+        }
     }
 
     public static void setDebug(boolean enabled) {
         if (config != null) {
             config.debugUnmatched = enabled;
-            config.save();
+            saveConfig(config, configDir);
+        }
+    }
+
+    private static void saveConfig(LedgerConfig cfg, Path dir) {
+        if (cfg == null) return;
+        try {
+            if (dir != null) {
+                Method withDir = LedgerConfig.class.getMethod("save", Path.class);
+                withDir.invoke(cfg, dir);
+                return;
+            }
+        } catch (NoSuchMethodException ignored) {
+        } catch (Exception e) {
+            LOG.error("設定の保存に失敗しました", e);
+            return;
+        }
+        try {
+            Method noArg = LedgerConfig.class.getMethod("save");
+            noArg.invoke(cfg);
+        } catch (Exception e) {
+            LOG.error("設定の保存に失敗しました", e);
         }
     }
 
@@ -72,7 +102,10 @@ public class DonutLedgerClient implements ClientModInitializer {
                 return;
             }
 
-            Transaction tx = ChatTransactionParser.parse(plain, System.currentTimeMillis());
+            if (parser == null) {
+                parser = new ChatTransactionParser();
+            }
+            Transaction tx = parser.parse(plain, System.currentTimeMillis());
             if (tx != null) {
                 store.add(tx);
                 if (config.notifyOnRecord) {
