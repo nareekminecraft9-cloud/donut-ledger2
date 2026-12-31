@@ -173,13 +173,14 @@ public class LedgerScreen extends Screen {
     private void renderHistory(DrawContext context, int x, int startY) {
         List<String> lines = new ArrayList<>();
         for (Transaction t : transactions) {
+            double realized = fifo.realizedProfitByTimestamp.getOrDefault(t.timestamp, 0.0);
             lines.add(String.format(Locale.ROOT, "%s [%s] %s x%d (%s) 利益:%s",
                 Formats.time(t.timestamp),
                 t.type.label,
                 t.item,
                 t.quantity,
                 formatMoney(t.total),
-                formatMoney(t.realizedProfit)));
+                formatMoney(realized)));
         }
         drawLines(context, x, startY, lines);
     }
