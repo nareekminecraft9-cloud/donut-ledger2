@@ -74,6 +74,22 @@ public class LedgerScreen extends Screen {
         super(Text.literal("DonutLedger"));
     }
 
+    public LedgerScreen(Screen parent) {
+        this();
+    }
+
+    public LedgerScreen(LedgerStore store) {
+        this();
+    }
+
+    public LedgerScreen(Screen parent, LedgerStore store) {
+        this();
+    }
+
+    public LedgerScreen(LedgerStore store, LedgerConfig config) {
+        this();
+    }
+
     @Override
     protected void init() {
         clearChildren();
